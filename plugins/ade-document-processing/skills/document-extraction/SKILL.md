@@ -55,7 +55,7 @@ If you have seen ADE code before, it was probably v1. These v1 idioms cause sile
 | Stale (v1) pattern | Current (v2) |
 |---|---|
 | `chunks` list in the response | `structure` tree of pages and blocks; slice `markdown` with each block's `grounding.range` |
-| 0-indexed page numbers | Pages are **1-indexed** in v2: `grounding.page`, `metadata.failed_pages`, `options.pages` |
+| 0-indexed page numbers | Pages are **1-indexed** in v2: `grounding.page`, Parse `metadata.failed_pages`, `options.pages` (Classify and Split stay 0-indexed) |
 | Box keys `left/top/right/bottom` | Renamed `xmin/ymin/xmax/ymax` (still normalized 0 to 1) |
 | `model=dpt-2-latest` | `model=dpt-3-pro-latest` (pin a dated snapshot such as `dpt-3-pro-20260710` in production) |
 | `confidence`, `low_confidence_spans` | Removed in v2. The DPT-3 Verity model returns a different signal: per-word `confidence` on `atomic_grounding` entries only, never on block, table, or page groundings |
@@ -318,7 +318,7 @@ curl -X POST 'https://api.ade.landing.ai/v1/ade/classify' \
   -F 'classes=[{"class":"invoice","description":"Commercial bill with line items and totals"},{"class":"bank_statement","description":"Monthly summary of account transactions"}]'
 ```
 
-For a PDF the response has exactly one `classification` entry per page, in page order. **Classify pages are 0-indexed; v2 Parse `options.pages` and `grounding.page` are 1-indexed, so add 1 when routing pages.** Unmatched pages come back as `unknown` with a `suggested_class`; a page the model did not answer is also `unknown`, but with `suggested_class` `null` (https://docs.landing.ai/dpt3/classify-response#pages-that-were-not-classified). Both libraries expose `client.classify` on the top-level client, not under `v2`: [Python](https://docs.landing.ai/dpt3/ade-python#classify-pages), [TypeScript](https://docs.landing.ai/dpt3/ade-typescript#classify-pages). Response fields: [classify-response](https://docs.landing.ai/dpt3/classify-response).
+For a PDF the response has exactly one `classification` entry per page, in page order. **Classify pages are 0-indexed; v2 Parse `options.pages` and `grounding.page` are 1-indexed, so add 1 when routing pages.** Unmatched pages come back as `unknown` with a `suggested_class`. A page the model did not answer has `class` `null` on the default `classify-20261111` and is listed in `metadata.failed_pages` (0-indexed); an older pinned version returns it as `unknown` with a `null` `suggested_class` and leaves `failed_pages` out. Code that only tests for `unknown` silently misses the `null` pages, so check `metadata.failed_pages` before routing (https://docs.landing.ai/dpt3/classify-response#pages-that-were-not-classified). Both libraries expose `client.classify` on the top-level client, not under `v2`: [Python](https://docs.landing.ai/dpt3/ade-python#classify-pages), [TypeScript](https://docs.landing.ai/dpt3/ade-typescript#classify-pages). Response fields: [classify-response](https://docs.landing.ai/dpt3/classify-response).
 
 ### Section: Table of Contents Generation
 
@@ -356,7 +356,7 @@ curl -X POST 'https://api.ade.landing.ai/v1/split' \
   -F 'split_class=[{"name":"Bank Statement","description":"Summary of account activity over a period"},{"name":"Pay Stub","description":"Earnings and deductions for one pay period","identifier":"Pay Stub Date"}]'
 ```
 
-**Split `pages` are 0-indexed; v2 Parse `grounding.page` is 1-indexed.** Both libraries expose `client.split` on the top-level client: [Python](https://docs.landing.ai/dpt3/ade-python#split-a-document), [TypeScript](https://docs.landing.ai/dpt3/ade-typescript#split-a-document). Response fields: [split-response](https://docs.landing.ai/dpt3/split-response). Existing calls to `POST /v1/ade/split` (on either host) reach this same endpoint. A separate Split v2 API is in Preview (select partners): https://docs.landing.ai/splitv2/splitv2.
+**Split `pages` are 0-indexed; v2 Parse `grounding.page` is 1-indexed.** The default `split-20261111` accepts up to 136 `split_class` entries (19 when you pin an older version) and lists pages the model gave no answer for in `metadata.failed_pages` (0-indexed). Those pages are in no split, so reconcile the splits against `page_count` rather than assuming they cover every page. Both libraries expose `client.split` on the top-level client: [Python](https://docs.landing.ai/dpt3/ade-python#split-a-document), [TypeScript](https://docs.landing.ai/dpt3/ade-typescript#split-a-document). Response fields: [split-response](https://docs.landing.ai/dpt3/split-response). Existing calls to `POST /v1/ade/split` (on either host) reach this same endpoint. A separate Split v2 API is in Preview (select partners): https://docs.landing.ai/splitv2/splitv2.
 
 ### v1 Parse and Extract (Superseded)
 
@@ -399,7 +399,7 @@ After stitching, validate with domain checks: column totals match a stated total
 
 - **Each file is one document of unknown type:** run a one-field Extract (an enum `type` field) on the parsed Markdown, then extract again with the type-specific schema.
 - **One file contains several documents:** Parse, then Split on the Markdown, then Extract per sub-document.
-- **Route pages before parsing:** use Classify on the raw file, then parse only the relevant pages with v2 `options.pages` (remember the 0-indexed to 1-indexed conversion).
+- **Route pages before parsing:** use Classify on the raw file, then parse only the relevant pages with v2 `options.pages` (remember the 0-indexed to 1-indexed conversion). Retry or flag the pages in Classify or Split `metadata.failed_pages` so unanswered pages are not silently dropped. Read the field as optional (older pinned versions leave it out, and the libraries' response types omit it and type Classify `class` as a string).
 
 ### RAG and Embedding Granularity
 
@@ -426,7 +426,7 @@ Embed `text`, `table`, and `card` blocks; exclude `marginalia` (running headers,
 
 ### Batch Processing and Scale
 
-- Batches run as `standard` jobs. Create every job first, record the `job_id`s, then wait on each; a create-then-wait loop per document serializes the batch on its slowest job. If a `job_id` is lost, find it with `GET /v2/parse/jobs` or `GET /v2/extract/jobs` (newest first; rows carry no result, so fetch each job by `job_id`) instead of resubmitting and paying twice. In a REST query string the page size is `pageSize`: `page_size` is silently ignored there and you get the default 10, although the libraries and the response call it `page_size`.
+- Batches run as `standard` jobs. Create every job first, record the `job_id`s, then wait on each; a create-then-wait loop per document serializes the batch on its slowest job. If a `job_id` is lost, find it with `GET /v2/parse/jobs` or `GET /v2/extract/jobs` (newest first; rows carry no result, so fetch each job by `job_id`) instead of resubmitting and paying twice. Each call returns one page (10 jobs by default, up to 100), so request `page` 0, 1, 2 and so on while `has_more` is `true` until you find the job. In a REST query string the page size is `pageSize`: `page_size` is silently ignored there and you get the default 10, although the libraries and the response call it `page_size`.
 - If you do fan out over sync endpoints, keep concurrency modest (single digits) and retry 429/5xx with exponential backoff, except a 429 on one oversized document, which no retry clears (see Processing Modes). Limits: https://docs.landing.ai/dpt3/rate-limits.
 - A sync request that times out (HTTP 504) means the document is too large for sync; resubmit it as a job rather than retrying.
 - Save every parse response to disk as you go; a re-run should never re-parse documents that already succeeded.
